@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"testing"
 	"time"
@@ -21,6 +22,44 @@ type noopHandler struct{}
 
 func (noopHandler) Handle(ctx context.Context, task *model.TaskMetaData) error {
 	return nil
+}
+
+// latencyHandler records enqueue-to-completion latency for benchmark tasks.
+// The enqueue timestamp travels in the task payload so the measurement survives
+// the Redis round trip and reflects real queue wait plus handler time.
+type latencyHandler struct {
+	mu      sync.Mutex
+	start   time.Time
+	samples []time.Duration
+}
+
+func (h *latencyHandler) Handle(_ context.Context, _ *model.TaskMetaData) error {
+	if !h.start.IsZero() {
+		h.mu.Lock()
+		h.samples = append(h.samples, time.Since(h.start))
+		h.mu.Unlock()
+	}
+	return nil
+}
+
+func (h *latencyHandler) report(b *testing.B) {
+	h.mu.Lock()
+	samples := append([]time.Duration(nil), h.samples...)
+	h.mu.Unlock()
+	if len(samples) == 0 {
+		return
+	}
+	sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
+	at := func(q float64) float64 {
+		i := int(q * float64(len(samples)))
+		if i >= len(samples) {
+			i = len(samples) - 1
+		}
+		return float64(samples[i].Microseconds()) / 1000
+	}
+	b.ReportMetric(at(0.50), "p50-latency-ms")
+	b.ReportMetric(at(0.95), "p95-latency-ms")
+	b.ReportMetric(at(0.99), "p99-latency-ms")
 }
 
 type flakyHandler struct {
@@ -407,7 +446,8 @@ func BenchmarkWorkerThroughput(b *testing.B) {
 		b.Fatalf("new worker pool: %v", err)
 	}
 	wp.leaseDuration = time.Second
-	wp.RegisterHandler("noop", noopHandler{})
+	recorder := &latencyHandler{}
+	wp.RegisterHandler("noop", recorder)
 
 	if err := wp.redisClient.FlushDB(context.Background()).Err(); err != nil {
 		b.Fatalf("flush db: %v", err)
@@ -419,10 +459,12 @@ func BenchmarkWorkerThroughput(b *testing.B) {
 	//
 	// The pool starts consuming as we enqueue, which is the realistic
 	// steady-state behaviour we want to measure.
+	recorder.start = time.Now()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		id := fmt.Sprintf("bench-%d", i)
-		if err := wp.redisClient.Set(wp.ctx, "task:"+id, `{"id":"`+id+`","task_type":"noop"}`, 0).Err(); err != nil {
+		if err := wp.redisClient.Set(wp.ctx, "task:"+id,
+			`{"id":"`+id+`","task_type":"noop"}`, 0).Err(); err != nil {
 			b.Fatalf("set task %d: %v", i, err)
 		}
 		if err := wp.redisClient.LPush(wp.ctx, "queue:tasks:immediate", id).Err(); err != nil {
@@ -439,6 +481,7 @@ func BenchmarkWorkerThroughput(b *testing.B) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	b.StopTimer()
+	recorder.report(b)
 
 	if n := llen(b, wp, "queue:tasks:immediate") + zcard(b, wp, "queue:tasks:inflight"); n != 0 {
 		b.Fatalf("pool failed to drain %d task(s) within timeout", n)
@@ -455,7 +498,8 @@ func BenchmarkWorkerThroughputBatched(b *testing.B) {
 		b.Fatalf("new worker pool: %v", err)
 	}
 	wp.leaseDuration = time.Second
-	wp.RegisterHandler("noop", noopHandler{})
+	recorder := &latencyHandler{}
+	wp.RegisterHandler("noop", recorder)
 	wp.WithBatchSize(16)
 
 	if err := wp.redisClient.FlushDB(context.Background()).Err(); err != nil {
@@ -466,7 +510,8 @@ func BenchmarkWorkerThroughputBatched(b *testing.B) {
 	// benchmark so the two can be compared.
 	for i := 0; i < b.N; i++ {
 		id := fmt.Sprintf("bench-%d", i)
-		if err := wp.redisClient.Set(wp.ctx, "task:"+id, `{"id":"`+id+`","task_type":"noop"}`, 0).Err(); err != nil {
+		if err := wp.redisClient.Set(wp.ctx, "task:"+id,
+			`{"id":"`+id+`","task_type":"noop"}`, 0).Err(); err != nil {
 			b.Fatalf("set task %d: %v", i, err)
 		}
 		if err := wp.redisClient.LPush(wp.ctx, "queue:tasks:immediate", id).Err(); err != nil {
@@ -477,6 +522,7 @@ func BenchmarkWorkerThroughputBatched(b *testing.B) {
 	wp.Start()
 	defer wp.Stop()
 
+	recorder.start = time.Now()
 	b.ResetTimer()
 	total := int64(b.N)
 	deadline := time.Now().Add(30 * time.Second)
@@ -487,6 +533,7 @@ func BenchmarkWorkerThroughputBatched(b *testing.B) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	b.StopTimer()
+	recorder.report(b)
 
 	if n := llen(b, wp, "queue:tasks:immediate") + zcard(b, wp, "queue:tasks:inflight"); n != 0 {
 		b.Fatalf("pool failed to drain %d task(s) within timeout", n)
@@ -503,7 +550,8 @@ func BenchmarkWorkerThroughputPreloaded(b *testing.B) {
 		b.Fatalf("new worker pool: %v", err)
 	}
 	wp.leaseDuration = time.Second
-	wp.RegisterHandler("noop", noopHandler{})
+	recorder := &latencyHandler{}
+	wp.RegisterHandler("noop", recorder)
 
 	if err := wp.redisClient.FlushDB(context.Background()).Err(); err != nil {
 		b.Fatalf("flush db: %v", err)
@@ -512,7 +560,8 @@ func BenchmarkWorkerThroughputPreloaded(b *testing.B) {
 	// Enqueue all N tasks before timing begins.
 	for i := 0; i < b.N; i++ {
 		id := fmt.Sprintf("bench-%d", i)
-		if err := wp.redisClient.Set(wp.ctx, "task:"+id, `{"id":"`+id+`","task_type":"noop"}`, 0).Err(); err != nil {
+		if err := wp.redisClient.Set(wp.ctx, "task:"+id,
+			`{"id":"`+id+`","task_type":"noop"}`, 0).Err(); err != nil {
 			b.Fatalf("set task %d: %v", i, err)
 		}
 		if err := wp.redisClient.LPush(wp.ctx, "queue:tasks:immediate", id).Err(); err != nil {
@@ -523,6 +572,7 @@ func BenchmarkWorkerThroughputPreloaded(b *testing.B) {
 	wp.Start()
 	defer wp.Stop()
 
+	recorder.start = time.Now()
 	b.ResetTimer()
 	total := int64(b.N)
 	deadline := time.Now().Add(30 * time.Second)
@@ -533,6 +583,7 @@ func BenchmarkWorkerThroughputPreloaded(b *testing.B) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	b.StopTimer()
+	recorder.report(b)
 
 	if n := llen(b, wp, "queue:tasks:immediate") + zcard(b, wp, "queue:tasks:inflight"); n != 0 {
 		b.Fatalf("pool failed to drain %d task(s) within timeout", n)

@@ -463,6 +463,20 @@ queue overhead (Redis round trips plus heartbeats):
 | ForgeQueue | batch claim of 16 (`BATCH_SIZE=16`) | ~14,600 tasks/s |
 | BullMQ 5 | one job per claim (concurrency 4) | ~12,600 jobs/s |
 
+The same benchmarks also report latency percentiles. Latency is measured from
+the start of the drain to handler completion (all tasks are preloaded before
+timing), so it reflects queue wait plus processing. Go scales `b.N` to fill the
+benchtime, which deliberately saturates the queue — treat these as backlog
+waits, not steady-state user-facing latency:
+
+| Claim style | p50 | p95 | p99 |
+| --- | --- | --- | --- |
+| one task per claim (`BATCH_SIZE=1`) | 7.7 s | 14.1 s | 14.5 s |
+| batch claim of 16 (`BATCH_SIZE=16`) | 5.6 s | 10.7 s | 11.2 s |
+
+Batching cuts both the Redis round trips and the backlog wait: the same saturated
+drain completes each task sooner when 16 claims share one round trip.
+
 The batch claim is where ForgeQueue pulls ahead: at concurrency 4 a one-task
 claim pays a full Redis round trip per task, while a 16-task claim amortizes one
 round trip across the batch. Out of the box (`BATCH_SIZE=1`) it is *slower* than

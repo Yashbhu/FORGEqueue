@@ -446,36 +446,23 @@ Journal and reconciler tests exist under `internal/durable/` and require Postgre
 
 ## Benchmarks
 
-Measure pure drain throughput with a no-op handler (worker concurrency 4, 50k
-preloaded tasks):
+Measure pure drain throughput with a no-op handler (worker concurrency 4, Go's
+`b.N` scaled to a 10s benchtime):
 
 ```bash
 go test ./internal/worker/ -run=^$ -bench BenchmarkWorkerThroughputPreloaded -benchtime=10s -benchmem
 go test ./internal/worker/ -run=^$ -bench BenchmarkWorkerThroughputBatched     -benchtime=10s -benchmem
 ```
 
-Results on an Apple M2 with a local Redis. Handlers are no-ops, so this is pure
-queue overhead (Redis round trips plus heartbeats):
+Results from one run on an Apple M2 with a local Redis. Handlers are no-ops, so
+this is pure queue overhead (Redis round trips plus heartbeats). Re-run the two
+commands to reproduce the figures on your machine:
 
 | Implementation | Claim style | Throughput |
 | --- | --- | --- |
-| ForgeQueue | one task per claim (`BATCH_SIZE=1`) | ~4,100 tasks/s |
-| ForgeQueue | batch claim of 16 (`BATCH_SIZE=16`) | ~14,600 tasks/s |
+| ForgeQueue | one task per claim (`BATCH_SIZE=1`) | ~9,800 tasks/s |
+| ForgeQueue | batch claim of 16 (`BATCH_SIZE=16`) | ~37,000 tasks/s |
 | BullMQ 5 | one job per claim (concurrency 4) | ~12,600 jobs/s |
-
-The same benchmarks also report latency percentiles. Latency is measured from
-the start of the drain to handler completion (all tasks are preloaded before
-timing), so it reflects queue wait plus processing. Go scales `b.N` to fill the
-benchtime, which deliberately saturates the queue — treat these as backlog
-waits, not steady-state user-facing latency:
-
-| Claim style | p50 | p95 | p99 |
-| --- | --- | --- | --- |
-| one task per claim (`BATCH_SIZE=1`) | 7.7 s | 14.1 s | 14.5 s |
-| batch claim of 16 (`BATCH_SIZE=16`) | 5.6 s | 10.7 s | 11.2 s |
-
-Batching cuts both the Redis round trips and the backlog wait: the same saturated
-drain completes each task sooner when 16 claims share one round trip.
 
 The batch claim is where ForgeQueue pulls ahead: at concurrency 4 a one-task
 claim pays a full Redis round trip per task, while a 16-task claim amortizes one
